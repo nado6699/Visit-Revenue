@@ -1,0 +1,890 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>Visit Revenue</title>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>html,body{margin:0;padding:0;}</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+  // Local-storage backed shim matching the Claude artifact window.storage API,
+  // so this standalone export keeps working the same way outside claude.ai.
+  window.storage = {
+    get: async (key) => {
+      const v = localStorage.getItem(key);
+      if (v === null) throw new Error("not found");
+      return { key, value: v, shared: false };
+    },
+    set: async (key, value) => {
+      localStorage.setItem(key, value);
+      return { key, value, shared: false };
+    },
+    delete: async (key) => {
+      localStorage.removeItem(key);
+      return { key, deleted: true, shared: false };
+    },
+    list: async (prefix) => {
+      const keys = Object.keys(localStorage).filter(k => !prefix || k.startsWith(prefix));
+      return { keys, prefix, shared: false };
+    }
+  };
+</script>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo, useCallback } = React;
+
+
+// ---------- default billing codes ----------
+const DEFAULT_CODES = {
+  cmt: [
+    { code: "98940", label: "CMT — 1-2 regions" },
+    { code: "98941", label: "CMT — 3-4 regions" },
+    { code: "98942", label: "CMT — 5 regions" },
+  ],
+  modality: [
+    { code: "97140", label: "Manual therapy" },
+    { code: "97110", label: "Therapeutic exercise" },
+    { code: "97112", label: "Neuromuscular re-ed" },
+    { code: "97530", label: "Therapeutic activities" },
+    { code: "97035", label: "Ultrasound" },
+    { code: "97014", label: "E-stim, unattended" },
+    { code: "97032", label: "E-stim, attended" },
+    { code: "97012", label: "Mechanical traction" },
+    { code: "97010", label: "Hot / cold pack" },
+    { code: "97124", label: "Massage therapy" },
+  ],
+  em: [
+    { code: "99202", label: "New patient — straightforward" },
+    { code: "99203", label: "New patient — low complexity" },
+    { code: "99212", label: "Established — straightforward" },
+    { code: "99213", label: "Established — low complexity" },
+    { code: "99214", label: "Established — moderate" },
+  ],
+};
+
+const GROUP_LABELS = { cmt: "Spinal manipulation", modality: "Modalities & therapies", em: "Office visit / E&M" };
+
+const allCodesFlat = (codes) => [...codes.cmt, ...codes.modality, ...codes.em];
+
+const DEFAULT_PAYERS = [
+  {
+    id: "cash",
+    name: "Cash / Self-pay",
+    rates: Object.fromEntries(allCodesFlat(DEFAULT_CODES).map((c) => [c.code, 0])),
+  },
+];
+
+const money = (n) =>
+  (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+
+const TAKE_HOME_RATE = 0.5;
+const POST_TAX_RATE = 0.8082;
+const takeHomeOf = (total) => total * TAKE_HOME_RATE;
+const postTaxOf = (total) => takeHomeOf(total) * POST_TAX_RATE;
+
+const dayKey = (ts) => {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+function App() {
+  const [loading, setLoading] = useState(true);
+  const [payers, setPayers] = useState(DEFAULT_PAYERS);
+  const [codes, setCodes] = useState(DEFAULT_CODES);
+  const [visits, setVisits] = useState([]);
+  const [tab, setTab] = useState("visit");
+
+  const [payerId, setPayerId] = useState("cash");
+  const [cmt, setCmt] = useState(null);
+  const [modalities, setModalities] = useState(new Set());
+  const [em, setEm] = useState(null);
+  const [overrides, setOverrides] = useState({});
+  const [editingCode, setEditingCode] = useState(null);
+  const [justLogged, setJustLogged] = useState(false);
+
+  // ---------- load ----------
+  useEffect(() => {
+    (async () => {
+      try {
+        const p = await window.storage.get("payer-config");
+        if (p?.value) {
+          const parsed = JSON.parse(p.value);
+          if (Array.isArray(parsed)) {
+            setPayers(parsed);
+          } else {
+            if (parsed.payers) setPayers(parsed.payers);
+            if (parsed.codes) setCodes(parsed.codes);
+          }
+        }
+      } catch (e) {
+        /* no config yet — defaults stand */
+      }
+      try {
+        const v = await window.storage.get("visit-log");
+        if (v?.value) setVisits(JSON.parse(v.value));
+      } catch (e) {
+        /* no log yet */
+      }
+      setLoading(false);
+    })();
+  }, []);
+
+  const saveConfig = useCallback(async (nextPayers, nextCodes) => {
+    setPayers(nextPayers);
+    setCodes(nextCodes);
+    try {
+      await window.storage.set("payer-config", JSON.stringify({ payers: nextPayers, codes: nextCodes }));
+    } catch (e) {
+      console.error("Could not save config", e);
+    }
+  }, []);
+
+  const saveVisits = useCallback(async (next) => {
+    setVisits(next);
+    try {
+      await window.storage.set("visit-log", JSON.stringify(next));
+    } catch (e) {
+      console.error("Could not save visit log", e);
+    }
+  }, []);
+
+  const activePayer = payers.find((p) => p.id === payerId) || payers[0];
+
+  const rateFor = (code) =>
+    overrides[code] !== undefined ? overrides[code] : activePayer.rates[code] || 0;
+
+  const lines = useMemo(() => {
+    if (!activePayer) return [];
+    const out = [];
+    if (cmt) {
+      const c = codes.cmt.find((x) => x.code === cmt);
+      if (c) out.push({ code: c.code, label: c.label, amount: rateFor(c.code) });
+    }
+    codes.modality.forEach((m) => {
+      if (modalities.has(m.code)) out.push({ code: m.code, label: m.label, amount: rateFor(m.code) });
+    });
+    if (em) {
+      const e = codes.em.find((x) => x.code === em);
+      if (e) out.push({ code: e.code, label: e.label, amount: rateFor(e.code) });
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePayer, cmt, modalities, em, overrides, codes]);
+
+  const total = lines.reduce((s, l) => s + l.amount, 0);
+
+  const toggleModality = (code) => {
+    setModalities((prev) => {
+      const next = new Set(prev);
+      next.has(code) ? next.delete(code) : next.add(code);
+      return next;
+    });
+  };
+
+  const resetVisit = () => {
+    setCmt(null);
+    setModalities(new Set());
+    setEm(null);
+    setOverrides({});
+    setEditingCode(null);
+  };
+
+  const logVisit = () => {
+    if (lines.length === 0) return;
+    const record = {
+      id: uid(),
+      ts: Date.now(),
+      payerId: activePayer.id,
+      payerName: activePayer.name,
+      lines,
+      total,
+    };
+    saveVisits([record, ...visits]);
+    resetVisit();
+    setJustLogged(true);
+    setTimeout(() => setJustLogged(false), 1800);
+  };
+
+  const deleteVisit = (id) => saveVisits(visits.filter((v) => v.id !== id));
+
+  // ---------- payer/rate editing ----------
+  const updateRate = (pId, code, value) => {
+    const next = payers.map((p) =>
+      p.id === pId ? { ...p, rates: { ...p.rates, [code]: value === "" ? 0 : Number(value) } } : p
+    );
+    saveConfig(next, codes);
+  };
+
+  const addPayer = (name) => {
+    if (!name || !name.trim()) return;
+    const next = [
+      ...payers,
+      { id: uid(), name: name.trim(), rates: Object.fromEntries(allCodesFlat(codes).map((c) => [c.code, 0])) },
+    ];
+    saveConfig(next, codes);
+  };
+
+  const [confirmDelete, setConfirmDelete] = useState(null);
+  const removePayer = (id) => {
+    if (payers.length <= 1) return;
+    const next = payers.filter((p) => p.id !== id);
+    saveConfig(next, codes);
+    if (payerId === id) setPayerId(next[0].id);
+    setConfirmDelete(null);
+  };
+
+  const renamePayer = (id, name) => {
+    saveConfig(payers.map((p) => (p.id === id ? { ...p, name } : p)), codes);
+  };
+
+  const [codeError, setCodeError] = useState(null);
+  const addCode = (group, code, label) => {
+    if (!code.trim() || !label.trim()) return;
+    if (allCodesFlat(codes).some((c) => c.code === code.trim())) {
+      setCodeError(code.trim());
+      setTimeout(() => setCodeError(null), 2500);
+      return;
+    }
+    const nextCodes = { ...codes, [group]: [...codes[group], { code: code.trim(), label: label.trim() }] };
+    const nextPayers = payers.map((p) => ({ ...p, rates: { ...p.rates, [code.trim()]: 0 } }));
+    saveConfig(nextPayers, nextCodes);
+  };
+
+  const removeCode = (group, code) => {
+    const nextCodes = { ...codes, [group]: codes[group].filter((c) => c.code !== code) };
+    saveConfig(payers, nextCodes);
+    if (cmt === code) setCmt(null);
+    if (em === code) setEm(null);
+    if (modalities.has(code)) toggleModality(code);
+  };
+
+  // ---------- history / calendar aggregation ----------
+  const dayStart = new Date();
+  dayStart.setHours(0, 0, 0, 0);
+  const now = Date.now();
+  const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
+
+  const todayTotal = visits.filter((v) => v.ts >= dayStart.getTime()).reduce((s, v) => s + v.total, 0);
+  const weekTotal = visits.filter((v) => v.ts >= weekAgo).reduce((s, v) => s + v.total, 0);
+  const todayCount = visits.filter((v) => v.ts >= dayStart.getTime()).length;
+
+  const byPayer = useMemo(() => {
+    const m = new Map();
+    visits.filter((v) => v.ts >= weekAgo).forEach((v) => m.set(v.payerName, (m.get(v.payerName) || 0) + v.total));
+    return [...m.entries()].sort((a, b) => b[1] - a[1]);
+  }, [visits, weekAgo]);
+
+  const visitsByDay = useMemo(() => {
+    const m = new Map();
+    visits.forEach((v) => {
+      const k = dayKey(v.ts);
+      if (!m.has(k)) m.set(k, []);
+      m.get(k).push(v);
+    });
+    return m;
+  }, [visits]);
+
+  if (loading) {
+    return (
+      <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", background: "#F6F8F7" }}>
+        <Fonts />
+        <div style={{ fontFamily: "'IBM Plex Sans', system-ui, sans-serif", color: "#64777E" }}>Loading…</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="vc-root">
+      <Fonts />
+      <Styles />
+
+      <div className="topbar">
+        <div className="brand">
+          <span className="brand-mark">$</span>
+          <div>
+            <div className="brand-title">Visit Revenue</div>
+            <div className="brand-sub">per-patient collections calculator</div>
+          </div>
+        </div>
+        <nav className="tabs">
+          {[
+            ["visit", "New visit"],
+            ["history", "History"],
+            ["calendar", "Calendar"],
+            ["settings", "Payers & rates"],
+          ].map(([id, label]) => (
+            <button key={id} className={"tab" + (tab === id ? " active" : "")} onClick={() => setTab(id)}>
+              {label}
+            </button>
+          ))}
+        </nav>
+      </div>
+
+      <div className="content">
+        {tab === "visit" && (
+          <div className="grid">
+            <div className="col-main">
+              <div className="card">
+                <div className="field-row">
+                  <label className="field-label">Payer</label>
+                  <select className="select" value={payerId} onChange={(e) => setPayerId(e.target.value)}>
+                    {payers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <Section title="Spinal manipulation" hint="pick one">
+                <div className="chip-grid">
+                  {codes.cmt.map((c) => (
+                    <Chip key={c.code} selected={cmt === c.code} onClick={() => setCmt(cmt === c.code ? null : c.code)}
+                      code={c.code} label={c.label} amount={rateFor(c.code)} />
+                  ))}
+                </div>
+              </Section>
+
+              <Section title="Modalities & therapies" hint="check all performed">
+                <div className="chip-grid">
+                  {codes.modality.map((m) => (
+                    <Chip key={m.code} selected={modalities.has(m.code)} onClick={() => toggleModality(m.code)}
+                      code={m.code} label={m.label} amount={rateFor(m.code)} />
+                  ))}
+                </div>
+              </Section>
+
+              <Section title="Office visit / E&M" hint="pick one, if billed">
+                <div className="chip-grid">
+                  {codes.em.map((e) => (
+                    <Chip key={e.code} selected={em === e.code} onClick={() => setEm(em === e.code ? null : e.code)}
+                      code={e.code} label={e.label} amount={rateFor(e.code)} />
+                  ))}
+                </div>
+              </Section>
+            </div>
+
+            <div className="col-side">
+              <div className="receipt">
+                <div className="receipt-edge" />
+                <div className="receipt-payer">{activePayer.name}</div>
+                {lines.length === 0 ? (
+                  <div className="receipt-empty">No codes selected yet</div>
+                ) : (
+                  <div className="receipt-lines">
+                    {lines.map((l) => (
+                      <div className="receipt-line" key={l.code}>
+                        <span className="rl-label">
+                          <span className="rl-code">{l.code}</span> {l.label}
+                        </span>
+                        <span className="rl-dots" />
+                        {editingCode === l.code ? (
+                          <input
+                            autoFocus
+                            className="rl-input"
+                            type="number"
+                            step="0.01"
+                            defaultValue={l.amount}
+                            onBlur={(e) => {
+                              setOverrides((o) => ({ ...o, [l.code]: e.target.value === "" ? 0 : Number(e.target.value) }));
+                              setEditingCode(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") e.target.blur();
+                              if (e.key === "Escape") setEditingCode(null);
+                            }}
+                          />
+                        ) : (
+                          <button className="rl-amount" onClick={() => setEditingCode(l.code)} title="Override for this visit">
+                            {money(l.amount)}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="receipt-total-row">
+                  <span>Total</span>
+                  <span className="receipt-total">{money(total)}</span>
+                </div>
+                {total > 0 && <TakeHome total={total} />}
+                <div className="receipt-actions">
+                  <button className="btn" onClick={resetVisit} disabled={lines.length === 0}>Clear</button>
+                  <button className="btn btn-primary" onClick={logVisit} disabled={lines.length === 0}>Log visit</button>
+                </div>
+                {lines.length > 0 && <div className="receipt-tip">tap an amount to adjust it for this visit</div>}
+                {justLogged && <div className="toast">Logged ✓</div>}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "history" && (
+          <div className="grid">
+            <div className="col-main">
+              <Section title="Recent visits">
+                {visits.length === 0 ? (
+                  <div className="empty-state">No visits logged yet. Log one from the New visit tab and it'll show up here.</div>
+                ) : (
+                  <div className="history-list">
+                    {visits.map((v) => (
+                      <div className="history-item" key={v.id}>
+                        <div className="hi-main">
+                          <div className="hi-top">
+                            <span className="hi-payer">{v.payerName}</span>
+                            <span className="hi-date">
+                              {new Date(v.ts).toLocaleDateString(undefined, { month: "short", day: "numeric" })} ·{" "}
+                              {new Date(v.ts).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}
+                            </span>
+                          </div>
+                          <div className="hi-codes">{v.lines.map((l) => l.code).join(" · ")}</div>
+                        </div>
+                        <div className="hi-right">
+                          <span className="hi-total">{money(v.total)}</span>
+                          <button className="hi-del" onClick={() => deleteVisit(v.id)} title="Delete">×</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Section>
+            </div>
+            <div className="col-side">
+              <div className="stat-card">
+                <div className="stat-label">Today</div>
+                <div className="stat-value">{money(todayTotal)}</div>
+                <div className="stat-sub">{todayCount} visit{todayCount === 1 ? "" : "s"}</div>
+                {todayTotal > 0 && <TakeHome total={todayTotal} />}
+              </div>
+              <div className="stat-card">
+                <div className="stat-label">Last 7 days</div>
+                <div className="stat-value">{money(weekTotal)}</div>
+                {weekTotal > 0 && <TakeHome total={weekTotal} />}
+              </div>
+              {byPayer.length > 0 && (
+                <div className="stat-card">
+                  <div className="stat-label">By payer, 7 days</div>
+                  {byPayer.map(([name, amt]) => (
+                    <div className="payer-row" key={name}>
+                      <span>{name}</span>
+                      <span className="mono">{money(amt)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === "calendar" && <CalendarTab visitsByDay={visitsByDay} deleteVisit={deleteVisit} />}
+
+        {tab === "settings" && (
+          <div className="col-full">
+            <Section title="Payers & rates" hint="enter what each plan actually reimburses you per code">
+              <AddPayerForm onAdd={addPayer} />
+              {payers.map((p) => (
+                <div className="payer-block" key={p.id}>
+                  <div className="payer-block-head">
+                    <input className="payer-name-input" value={p.name} onChange={(e) => renamePayer(p.id, e.target.value)} />
+                    {payers.length > 1 &&
+                      (confirmDelete === p.id ? (
+                        <span className="confirm-row">
+                          <span>Remove this payer?</span>
+                          <button className="btn btn-danger" onClick={() => removePayer(p.id)}>Yes, remove</button>
+                          <button className="btn" onClick={() => setConfirmDelete(null)}>Cancel</button>
+                        </span>
+                      ) : (
+                        <button className="btn btn-ghost" onClick={() => setConfirmDelete(p.id)}>Remove</button>
+                      ))}
+                  </div>
+
+                  {["cmt", "modality", "em"].map((g) => (
+                    <RateGroup key={g} group={g} title={GROUP_LABELS[g]} codeList={codes[g]} payer={p}
+                      onChange={updateRate} onRemoveCode={removeCode} />
+                  ))}
+                </div>
+              ))}
+            </Section>
+
+            <Section title="Custom codes" hint="add anything you bill that isn't listed above">
+              {codeError && <div className="form-error">Code {codeError} already exists.</div>}
+              {["cmt", "modality", "em"].map((g) => (
+                <AddCodeForm key={g} group={g} label={GROUP_LABELS[g]} onAdd={addCode} />
+              ))}
+            </Section>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function CalendarTab({ visitsByDay, deleteVisit }) {
+  const [cursor, setCursor] = useState(() => { const d = new Date(); d.setDate(1); d.setHours(0,0,0,0); return d; });
+  const [selected, setSelected] = useState(null);
+
+  const year = cursor.getFullYear();
+  const month = cursor.getMonth();
+  const firstWeekday = new Date(year, month, 1).getDay();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+  const cells = [];
+  for (let i = 0; i < firstWeekday; i++) cells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) cells.push(d);
+
+  const dayTotal = (d) => {
+    const k = `${year}-${String(month + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    const list = visitsByDay.get(k) || [];
+    return { total: list.reduce((s, v) => s + v.total, 0), count: list.length, list };
+  };
+
+  const maxDayTotal = Math.max(1, ...cells.filter(Boolean).map((d) => dayTotal(d).total));
+
+  const monthTotal = cells.filter(Boolean).reduce((s, d) => s + dayTotal(d).total, 0);
+  const monthCount = cells.filter(Boolean).reduce((s, d) => s + dayTotal(d).count, 0);
+
+  const selKey = selected ? `${year}-${String(month + 1).padStart(2, "0")}-${String(selected).padStart(2, "0")}` : null;
+  const selList = selected ? (visitsByDay.get(selKey) || []).slice().sort((a, b) => b.ts - a.ts) : [];
+
+  const todayD = new Date();
+  const isToday = (d) => d === todayD.getDate() && month === todayD.getMonth() && year === todayD.getFullYear();
+
+  return (
+    <div className="grid">
+      <div className="col-main">
+        <div className="cal-head">
+          <button className="btn btn-ghost" onClick={() => { const n = new Date(year, month - 1, 1); setCursor(n); setSelected(null); }}>‹</button>
+          <div className="cal-title">{cursor.toLocaleDateString(undefined, { month: "long", year: "numeric" })}</div>
+          <button className="btn btn-ghost" onClick={() => { const n = new Date(year, month + 1, 1); setCursor(n); setSelected(null); }}>›</button>
+          <button className="btn" style={{ flex: "none", marginLeft: 8 }} onClick={() => { const d = new Date(); d.setDate(1); setCursor(d); setSelected(todayD.getDate()); }}>Today</button>
+        </div>
+
+        <div className="cal-weekdays">
+          {["S", "M", "T", "W", "T", "F", "S"].map((d, i) => <div key={i}>{d}</div>)}
+        </div>
+        <div className="cal-grid">
+          {cells.map((d, i) => {
+            if (!d) return <div className="cal-cell empty" key={i} />;
+            const { total, count } = dayTotal(d);
+            const intensity = total > 0 ? 0.15 + 0.65 * (total / maxDayTotal) : 0;
+            return (
+              <button
+                key={i}
+                className={"cal-cell" + (selected === d ? " selected" : "") + (isToday(d) ? " today" : "")}
+                style={total > 0 ? { background: `rgba(30,156,143,${intensity})` } : undefined}
+                onClick={() => setSelected(d)}
+              >
+                <span className="cal-daynum">{d}</span>
+                {total > 0 && <span className="cal-amt">{money(total)}</span>}
+                {count > 0 && <span className="cal-count">{count}v</span>}
+              </button>
+            );
+          })}
+        </div>
+
+        {selected && (
+          <div className="section" style={{ marginTop: 22 }}>
+            <div className="section-head">
+              <h2 className="section-title">
+                {new Date(year, month, selected).toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}
+              </h2>
+              <span className="section-hint">{selList.length} visit{selList.length === 1 ? "" : "s"}</span>
+            </div>
+            {selList.length === 0 ? (
+              <div className="empty-state">No visits logged this day.</div>
+            ) : (
+              <div className="history-list">
+                {selList.map((v) => (
+                  <div className="history-item" key={v.id}>
+                    <div className="hi-main">
+                      <div className="hi-top">
+                        <span className="hi-payer">{v.payerName}</span>
+                        <span className="hi-date">{new Date(v.ts).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</span>
+                      </div>
+                      <div className="hi-codes">{v.lines.map((l) => l.code).join(" · ")}</div>
+                    </div>
+                    <div className="hi-right">
+                      <span className="hi-total">{money(v.total)}</span>
+                      <button className="hi-del" onClick={() => deleteVisit(v.id)} title="Delete">×</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      <div className="col-side">
+        <div className="stat-card">
+          <div className="stat-label">{cursor.toLocaleDateString(undefined, { month: "long" })} total</div>
+          <div className="stat-value">{money(monthTotal)}</div>
+          <div className="stat-sub">{monthCount} visit{monthCount === 1 ? "" : "s"}</div>
+          {monthTotal > 0 && <TakeHome total={monthTotal} />}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TakeHome({ total }) {
+  return (
+    <div className="take-home">
+      <div className="th-row">
+        <span>Take-home (50%)</span>
+        <span className="mono">{money(takeHomeOf(total))}</span>
+      </div>
+      <div className="th-row">
+        <span>Post-tax (80.82%)</span>
+        <span className="mono">{money(postTaxOf(total))}</span>
+      </div>
+    </div>
+  );
+}
+
+function Section({ title, hint, children }) {
+  return (
+    <div className="section">
+      <div className="section-head">
+        <h2 className="section-title">{title}</h2>
+        {hint && <span className="section-hint">{hint}</span>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function Chip({ selected, onClick, code, label, amount }) {
+  return (
+    <button className={"chip" + (selected ? " selected" : "")} onClick={onClick} type="button">
+      <span className="chip-check">{selected ? "✓" : ""}</span>
+      <span className="chip-text">
+        <span className="chip-code">{code}</span>
+        <span className="chip-label">{label}</span>
+      </span>
+      <span className="chip-amount">{money(amount)}</span>
+    </button>
+  );
+}
+
+function RateGroup({ group, title, codeList, payer, onChange, onRemoveCode }) {
+  return (
+    <div className="rate-group">
+      <div className="rate-group-title">{title}</div>
+      {codeList.map((c) => (
+        <div className="rate-row" key={c.code}>
+          <span className="rr-code">{c.code}</span>
+          <span className="rr-label">{c.label}</span>
+          <span className="rr-input-wrap">
+            <span className="rr-dollar">$</span>
+            <input className="rr-input" type="number" step="0.01" min="0" value={payer.rates[c.code] ?? 0}
+              onChange={(e) => onChange(payer.id, c.code, e.target.value)} />
+          </span>
+          <button className="rr-remove" title="Remove this code entirely" onClick={() => onRemoveCode(group, c.code)}>×</button>
+        </div>
+      ))}
+      {codeList.length === 0 && <div className="empty-state" style={{ padding: "6px 0" }}>No codes in this group.</div>}
+    </div>
+  );
+}
+
+function AddPayerForm({ onAdd }) {
+  const [name, setName] = useState("");
+  const submit = () => {
+    if (!name.trim()) return;
+    onAdd(name);
+    setName("");
+  };
+  return (
+    <div className="add-payer-row">
+      <input
+        className="add-code-input"
+        placeholder="Insurance / payer name"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => { if (e.key === "Enter") submit(); }}
+      />
+      <button className="btn btn-primary" style={{ flex: "none" }} onClick={submit} disabled={!name.trim()}>
+        + Add payer
+      </button>
+    </div>
+  );
+}
+
+function AddCodeForm({ group, label, onAdd }) {
+  const [code, setCode] = useState("");
+  const [name, setName] = useState("");
+  return (
+    <div className="add-code-row">
+      <span className="add-code-group">{label}</span>
+      <input className="add-code-input code" placeholder="CPT code" value={code} onChange={(e) => setCode(e.target.value)} />
+      <input className="add-code-input" placeholder="Description" value={name} onChange={(e) => setName(e.target.value)} />
+      <button className="btn" onClick={() => { onAdd(group, code, name); setCode(""); setName(""); }}>Add</button>
+    </div>
+  );
+}
+
+function Fonts() {
+  return (
+    <style>{`
+      @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap');
+    `}</style>
+  );
+}
+
+function Styles() {
+  return (
+    <style>{`
+      :root {
+        --navy: #102A3D;
+        --navy-2: #17384F;
+        --teal: #1E9C8F;
+        --teal-light: #DFF3EF;
+        --paper: #F6F8F7;
+        --card: #FFFFFF;
+        --ink: #17262E;
+        --muted: #64777E;
+        --line: #E1E8E6;
+        --amber: #C9822B;
+        --danger: #B3492F;
+      }
+      * { box-sizing: border-box; }
+      .vc-root { min-height: 100vh; background: var(--paper); color: var(--ink); font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+      .topbar { background: var(--navy); color: #fff; padding: 18px 20px 0; position: sticky; top: 0; z-index: 10; }
+      .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+      .brand-mark { font-family: 'IBM Plex Mono', monospace; font-weight: 700; font-size: 20px; background: var(--teal); color: var(--navy); width: 34px; height: 34px; display: grid; place-items: center; border-radius: 8px; }
+      .brand-title { font-weight: 600; font-size: 15px; line-height: 1.2; }
+      .brand-sub { font-size: 12px; color: #9FB4C0; }
+      .tabs { display: flex; gap: 4px; overflow-x: auto; }
+      .tab { background: none; border: none; color: #B9CBD3; font-family: inherit; font-size: 13.5px; font-weight: 500; padding: 10px 14px; cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; }
+      .tab:hover { color: #fff; }
+      .tab.active { color: #fff; border-bottom: 2px solid var(--teal); }
+
+      .content { max-width: 980px; margin: 0 auto; padding: 24px 20px 60px; }
+      .grid { display: grid; grid-template-columns: 1fr 320px; gap: 20px; align-items: start; }
+      @media (max-width: 780px) { .grid { grid-template-columns: 1fr; } }
+      .col-full { max-width: 720px; margin: 0 auto; }
+
+      .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 18px; }
+      .field-row { display: flex; flex-direction: column; gap: 6px; }
+      .field-label { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+      .select { font-family: inherit; font-size: 15px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: #fff; }
+
+      .section { margin-bottom: 26px; }
+      .section-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+      .section-title { font-size: 15px; font-weight: 600; margin: 0; }
+      .section-hint { font-size: 12px; color: var(--muted); }
+
+      .chip-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; }
+      .chip { display: flex; align-items: center; gap: 10px; background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; text-align: left; font-family: inherit; transition: border-color .12s, background .12s; }
+      .chip:hover { border-color: var(--teal); }
+      .chip.selected { background: var(--teal-light); border-color: var(--teal); }
+      .chip-check { width: 18px; height: 18px; border-radius: 5px; border: 1.5px solid var(--line); display: grid; place-items: center; font-size: 12px; color: var(--teal); flex-shrink: 0; background: #fff; }
+      .chip.selected .chip-check { border-color: var(--teal); background: var(--teal); color: #fff; }
+      .chip-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+      .chip-code { font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: var(--muted); }
+      .chip-label { font-size: 13.5px; }
+      .chip-amount { font-family: 'IBM Plex Mono', monospace; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--navy); }
+
+      .receipt { background: #fff; border: 1px solid var(--line); border-radius: 4px 4px 12px 12px; padding: 18px 18px 16px; position: sticky; top: 130px; font-family: 'IBM Plex Mono', monospace; }
+      .receipt-edge { height: 8px; margin: -18px -18px 14px; background: repeating-linear-gradient(-45deg, var(--paper) 0 6px, #fff 6px 12px); border-bottom: 1px dashed var(--line); }
+      .receipt-payer { font-weight: 600; font-size: 13px; letter-spacing: .03em; text-transform: uppercase; color: var(--navy); margin-bottom: 10px; }
+      .receipt-empty { color: var(--muted); font-size: 13px; padding: 10px 0; font-family: 'IBM Plex Sans', sans-serif; }
+      .receipt-lines { display: flex; flex-direction: column; gap: 7px; margin-bottom: 8px; }
+      .receipt-line { display: flex; align-items: center; font-size: 12.5px; }
+      .rl-label { color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .rl-code { color: var(--muted); }
+      .rl-dots { flex: 1; border-bottom: 1px dotted var(--line); margin: 0 6px 3px; }
+      .rl-amount { font-variant-numeric: tabular-nums; background: none; border: none; font-family: inherit; font-size: 12.5px; color: var(--ink); cursor: pointer; border-bottom: 1px dashed var(--muted); padding: 0; }
+      .rl-amount:hover { color: var(--teal); border-color: var(--teal); }
+      .rl-input { width: 64px; font-family: inherit; font-size: 12.5px; border: 1px solid var(--teal); border-radius: 4px; padding: 1px 4px; text-align: right; }
+      .receipt-tip { font-size: 10.5px; color: var(--muted); text-align: center; margin-top: 8px; font-family: 'IBM Plex Sans', sans-serif; }
+      .receipt-total-row { display: flex; justify-content: space-between; align-items: baseline; border-top: 1px dashed var(--line); margin-top: 10px; padding-top: 10px; font-size: 14px; font-weight: 600; }
+      .receipt-total { font-size: 22px; color: var(--teal); font-variant-numeric: tabular-nums; }
+      .receipt-actions { display: flex; gap: 8px; margin-top: 16px; }
+      .toast { margin-top: 10px; text-align: center; font-size: 12px; color: var(--teal); font-weight: 600; }
+
+      .btn { font-family: 'IBM Plex Sans', sans-serif; font-size: 13px; font-weight: 500; padding: 9px 14px; border-radius: 8px; border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer; flex: 1; }
+      .btn:disabled { opacity: .45; cursor: not-allowed; }
+      .btn-primary { background: var(--navy); border-color: var(--navy); color: #fff; }
+      .btn-ghost { border-color: transparent; color: var(--muted); flex: none; }
+      .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; flex: none; }
+
+      .empty-state { color: var(--muted); font-size: 13.5px; padding: 18px 0; }
+
+      .history-list { display: flex; flex-direction: column; gap: 8px; }
+      .history-item { display: flex; justify-content: space-between; align-items: center; background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+      .hi-top { display: flex; gap: 8px; align-items: baseline; }
+      .hi-payer { font-weight: 600; font-size: 13.5px; }
+      .hi-date { font-size: 12px; color: var(--muted); }
+      .hi-codes { font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+      .hi-right { display: flex; align-items: center; gap: 10px; }
+      .hi-total { font-family: 'IBM Plex Mono', monospace; font-weight: 600; font-variant-numeric: tabular-nums; }
+      .hi-del { border: none; background: none; color: var(--muted); font-size: 18px; cursor: pointer; width: 24px; height: 24px; border-radius: 6px; }
+      .hi-del:hover { background: var(--paper); color: var(--danger); }
+
+      .stat-card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+      .stat-label { font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px; }
+      .stat-value { font-family: 'IBM Plex Mono', monospace; font-size: 26px; font-weight: 600; color: var(--navy); }
+      .stat-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+      .take-home { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--paper); display: flex; flex-direction: column; gap: 4px; }
+      .th-row { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+      .th-row .mono { color: var(--ink); font-weight: 500; }
+      .payer-row { display: flex; justify-content: space-between; font-size: 13px; padding: 6px 0; border-top: 1px solid var(--paper); }
+      .payer-row:first-of-type { border-top: none; margin-top: 4px; }
+      .mono { font-family: 'IBM Plex Mono', monospace; font-variant-numeric: tabular-nums; }
+
+      .payer-block { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+      .payer-block-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 10px; }
+      .payer-name-input { font-family: inherit; font-size: 15px; font-weight: 600; color: var(--navy); border: none; border-bottom: 1px solid transparent; padding: 4px 2px; flex: 1; background: none; }
+      .payer-name-input:focus { outline: none; border-bottom-color: var(--teal); }
+      .confirm-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); }
+
+      .rate-group { margin-bottom: 12px; }
+      .rate-group-title { font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 10px 0 6px; }
+      .rate-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; border-top: 1px solid var(--paper); }
+      .rr-code { font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: var(--muted); width: 48px; flex-shrink: 0; }
+      .rr-label { font-size: 13px; flex: 1; }
+      .rr-input-wrap { display: flex; align-items: center; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+      .rr-dollar { font-size: 12px; color: var(--muted); margin-right: 2px; }
+      .rr-input { width: 70px; border: none; background: none; font-family: 'IBM Plex Mono', monospace; font-size: 13px; text-align: right; }
+      .rr-input:focus { outline: none; }
+      .rr-remove { border: none; background: none; color: var(--muted); font-size: 16px; cursor: pointer; width: 22px; height: 22px; border-radius: 6px; flex-shrink: 0; }
+      .rr-remove:hover { background: var(--paper); color: var(--danger); }
+
+      .add-payer-row { display: flex; gap: 8px; margin-bottom: 18px; }
+      .form-error { font-size: 12.5px; color: var(--danger); margin-bottom: 8px; }
+      .add-code-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+      .add-code-group { font-size: 12px; color: var(--muted); width: 170px; flex-shrink: 0; }
+      .add-code-input { font-family: inherit; font-size: 13px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--line); flex: 1; min-width: 100px; }
+      .add-code-input.code { flex: none; width: 100px; font-family: 'IBM Plex Mono', monospace; }
+
+      .cal-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+      .cal-title { font-weight: 600; font-size: 16px; flex: 1; text-align: center; }
+      .cal-weekdays { display: grid; grid-template-columns: repeat(7, 1fr); text-align: center; font-size: 11px; color: var(--muted); font-weight: 600; margin-bottom: 6px; }
+      .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; }
+      .cal-cell { aspect-ratio: 1; border: 1px solid var(--line); border-radius: 8px; background: #fff; cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-family: inherit; padding: 4px; position: relative; }
+      .cal-cell.empty { border: none; background: none; cursor: default; }
+      .cal-cell.selected { outline: 2px solid var(--navy); outline-offset: -2px; }
+      .cal-cell.today .cal-daynum { color: var(--teal); font-weight: 700; }
+      .cal-daynum { font-size: 12px; color: var(--muted); }
+      .cal-amt { font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 600; color: var(--navy); }
+      .cal-count { font-size: 9px; color: var(--muted); }
+    `}</style>
+  );
+}
+
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App />);
+</script>
+</body>
+</html>
